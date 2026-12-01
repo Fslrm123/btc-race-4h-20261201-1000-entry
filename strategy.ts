@@ -103,6 +103,7 @@ export interface Params {
   mrUpOnly: boolean; // true: only when regime == up; false: any regime except down
   mrMaxLots: number;
   mrCooldownBars: number;
+  mrExitOnDown: boolean; // exit snap-back lots early when the regime flips to down
   paceGapBars: number;
   paceUsd: number;
   paceWindowTrades: number;
@@ -176,6 +177,7 @@ export const DEFAULT_PARAMS: Params = {
   mrUpOnly: false,
   mrMaxLots: 1,
   mrCooldownBars: 5,
+  mrExitOnDown: true,
   paceGapBars: 5,
   paceUsd: 105,
   paceWindowTrades: 22,
@@ -461,7 +463,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           const bouncePrice = (lot.entryPrice * BigInt(10000 + p.mrBounceBps)) / 10000n;
           const slPrice = (lot.entryPrice * BigInt(10000 - p.mrSlBps)) / 10000n;
           const aged = batch.seq - lot.entrySeq >= p.mrTimeStopBars;
-          if (closeRaw >= bouncePrice || closeRaw <= slPrice || aged) {
+          if (closeRaw >= bouncePrice || closeRaw <= slPrice || aged || (p.mrExitOnDown && regime === 'down')) {
             if (pushSell(lot.qty, p.slipLotSell, sellPrefix)) {
               lastLotExitSeq = batch.seq;
               lastMrExitSeq = batch.seq;
