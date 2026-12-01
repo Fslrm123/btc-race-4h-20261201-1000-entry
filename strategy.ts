@@ -262,6 +262,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
   let tradesFilled = 0;
   let orderCounter = 0;
   let flattenedOnce = false;
+  let flattenQueued = false;
   let flattenBlockUntilSeq = -1;
   let regimeState: 'up' | 'neutral' | 'down' = 'neutral';
   let regimeCandidate: 'up' | 'neutral' | 'down' = 'neutral';
@@ -436,10 +437,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
 
     // ---- End-of-window flatten: lock in near the end of a 240-bar window, once. ----
     // Scored seq counts from the first tradeable batch, so a warm-up (if any) cannot shift it.
+    // The sell is retried on later bars if it was rejected (position still held); the one-shot
+    // latch only sets once the account is actually flat after a queued flatten.
     const scoredSeq = batch.seq - state.warmupBars;
+    if (flattenQueued && heldQty === 0n) flattenedOnce = true;
     if (p.flattenAtSeq > 0 && !flattenedOnce && scoredSeq >= p.flattenAtSeq && heldQty > 0n && !inEquityStop) {
       if (pushSell(heldQty, p.slipEmergency, 'xs')) {
-        flattenedOnce = true;
+        flattenQueued = true;
         flattenBlockUntilSeq = batch.seq + p.flattenCooldownBars;
         return orders;
       }
