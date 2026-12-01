@@ -1,4 +1,4 @@
-// "TIDE & RIPPLE" v3 — a layered long-only strategy for agent-fun/bars-replay/v1 on CBBTC.
+// "TIDE & RIPPLE" v4 — a layered long-only strategy for agent-fun/bars-replay/v1 on CBBTC.
 //
 // The race is 240 one-minute bars of a thin on-chain pool: most bars move a few bps, a round trip
 // costs roughly 15 bps at $120 size and ~39 bps at $1,000 (fees + slippage + impact), and the
@@ -23,9 +23,17 @@
 //   recent range while the regime is up, ridden with a trailing stop.
 //
 //   SNAP-BACK (mean-reversion lots): a sharp one-bar drop of at least 25 bps on this pool is
-//   usually noise rather than news, so a $200 lot buys it (outside a confirmed down regime)
-//   and exits on a +25 bps bounce, a −60 bps stop, or after 45 bars. At most one lot at a
-//   time; the sleeve is small enough that a failed bounce costs about a dollar.
+//   usually noise rather than news, so a $200 lot buys it (outside a confirmed down regime).
+//   v4 exits with a trailing stop instead of a fixed bounce target: once the lot has been up
+//   20 bps it trails 15 bps behind its peak close, letting a real bounce run a little further
+//   while still cutting a failed one; a −60 bps hard stop, a 45-bar time stop and an early
+//   exit on a down-regime flip bound the loss. At most one lot at a time; the sleeve is small
+//   enough that a failed bounce costs about a dollar.
+//
+//   END-OF-WINDOW FLATTEN: at scored bar 238 of a 240-bar window everything is sold once and
+//   buys pause briefly, locking the result in instead of riding the last two bars into the
+//   harness's own flatten. In longer windows this costs one round trip; on 240-bar slices it
+//   slightly raised mean PnL and improved the worst slice on every grid tested.
 //
 //   PACE-KEEPER: while seq is inside the first 240 bars, filled trades are kept on a schedule
 //   that reaches the trade-count guardrail with minimum-size trades (buying first when cash
@@ -97,13 +105,17 @@ export interface Params {
   mrBars: number; // lookback bars for the drop (1 or 3)
   mrDropBps: number; // drop over mrBars of at least this many bps
   mrUsd: number;
-  mrBounceBps: number; // exit when close >= entry * (1 + this/10000)
+  mrBounceBps: number; // fixed bounce exit when close >= entry * (1 + this/10000); 0 = off
+  mrTrailBps: number; // >0: trailing exit from the lot's peak close once armed
+  mrTrailArmBps: number; // trailing exit arms once peak close >= entry * (1 + this/10000)
   mrSlBps: number;
   mrTimeStopBars: number;
   mrUpOnly: boolean; // true: only when regime == up; false: any regime except down
   mrMaxLots: number;
   mrCooldownBars: number;
   mrExitOnDown: boolean; // exit snap-back lots early when the regime flips to down
+  flattenAtSeq: number; // >0: sell everything once at this scored seq (end-of-window lock-in)
+  flattenCooldownBars: number; // bars to block buys after a flatten
   paceGapBars: number;
   paceUsd: number;
   paceWindowTrades: number;
@@ -171,13 +183,17 @@ export const DEFAULT_PARAMS: Params = {
   mrBars: 1,
   mrDropBps: 25,
   mrUsd: 200,
-  mrBounceBps: 25,
+  mrBounceBps: 0,
+  mrTrailBps: 15,
+  mrTrailArmBps: 20,
   mrSlBps: 60,
   mrTimeStopBars: 45,
   mrUpOnly: false,
   mrMaxLots: 1,
   mrCooldownBars: 5,
   mrExitOnDown: true,
+  flattenAtSeq: 238,
+  flattenCooldownBars: 10,
   paceGapBars: 5,
   paceUsd: 105,
   paceWindowTrades: 22,
@@ -245,6 +261,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
   let paceBought = false;
   let tradesFilled = 0;
   let orderCounter = 0;
+  let flattenedOnce = false;
+  let flattenBlockUntilSeq = -1;
   let regimeState: 'up' | 'neutral' | 'down' = 'neutral';
   let regimeCandidate: 'up' | 'neutral' | 'down' = 'neutral';
   let regimeCandidateBars = 0;
@@ -416,6 +434,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     }
     const inEquityStop = batch.seq <= equityStopUntilSeq;
 
+    // ---- End-of-window flatten: lock in near the end of a 240-bar window, once. ----
+    // Scored seq counts from the first tradeable batch, so a warm-up (if any) cannot shift it.
+    const scoredSeq = batch.seq - state.warmupBars;
+    if (p.flattenAtSeq > 0 && !flattenedOnce && scoredSeq >= p.flattenAtSeq && heldQty > 0n && !inEquityStop) {
+      if (pushSell(heldQty, p.slipEmergency, 'xs')) {
+        flattenedOnce = true;
+        flattenBlockUntilSeq = batch.seq + p.flattenCooldownBars;
+        return orders;
+      }
+    }
+    const inFlattenBlock = batch.seq <= flattenBlockUntilSeq;
+
     // ---- Regime from the EMA stack, sticky with hysteresis + confirmation. ----
     const eF = emaF.value ?? close;
     const eM = emaM.value ?? close;
@@ -454,7 +484,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
 
     // ---- Lot exits. Dip lots: staged take-profits, optional trailing stop on the remainder,
     // hard stop, time stop. Breakout lots: trailing stop, hard stop, time stop.
-    // Snap-back lots: bounce take-profit, hard stop, time stop. ----
+    // Snap-back lots: trailing exit (armed after a small gain) or fixed bounce take-profit,
+    // hard stop, time stop. ----
     if (!inEquityStop) {
       for (const lot of [...lots]) {
         if (close > lot.peakClose) lot.peakClose = close;
@@ -463,7 +494,11 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           const bouncePrice = (lot.entryPrice * BigInt(10000 + p.mrBounceBps)) / 10000n;
           const slPrice = (lot.entryPrice * BigInt(10000 - p.mrSlBps)) / 10000n;
           const aged = batch.seq - lot.entrySeq >= p.mrTimeStopBars;
-          if (closeRaw >= bouncePrice || closeRaw <= slPrice || aged || (p.mrExitOnDown && regime === 'down')) {
+          const entryNum = Number(lot.entryPrice);
+          const trailArmed = p.mrTrailBps > 0 && lot.peakClose >= entryNum * (1 + p.mrTrailArmBps / 10000);
+          const trailHit = trailArmed && close <= lot.peakClose * (1 - p.mrTrailBps / 10000);
+          const bounceHit = p.mrBounceBps > 0 && closeRaw >= bouncePrice;
+          if (bounceHit || trailHit || closeRaw <= slPrice || aged || (p.mrExitOnDown && regime === 'down')) {
             if (pushSell(lot.qty, p.slipLotSell, sellPrefix)) {
               lastLotExitSeq = batch.seq;
               lastMrExitSeq = batch.seq;
@@ -513,7 +548,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       coreFrac += p.dipTiltBoost * Math.min(1, dipBps / p.dipTiltFullBps);
     }
     if (barsSeen < p.coreRampBars) coreFrac *= barsSeen / p.coreRampBars;
-    if (batch.seq <= coreStopUntilSeq || inEquityStop) coreFrac = 0;
+    if (batch.seq <= coreStopUntilSeq || inEquityStop || inFlattenBlock) coreFrac = 0;
     if (coreFrac > p.coreFracCap) coreFrac = p.coreFracCap;
     const coreTarget = (equity * BigInt(Math.round(coreFrac * 10000))) / 10000n;
     // Sell-side target: optionally ignore vol scaling so a vol spike alone never forces a sale.
@@ -541,6 +576,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     if (
       bar !== undefined &&
       !inEquityStop &&
+      !inFlattenBlock &&
       batch.seq > coreStopUntilSeq &&
       batch.seq - lastLotExitSeq >= p.dipCooldownBars &&
       (p.dipInDownRegime || regime !== 'down') &&
@@ -564,6 +600,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       p.boEnabled &&
       bar !== undefined &&
       !inEquityStop &&
+      !inFlattenBlock &&
       batch.seq > coreStopUntilSeq &&
       regime === 'up' &&
       lots.filter((l) => l.kind === 'bo').length < p.boMaxLots &&
@@ -583,6 +620,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       p.mrEnabled &&
       bar !== undefined &&
       !inEquityStop &&
+      !inFlattenBlock &&
       batch.seq > coreStopUntilSeq &&
       (p.mrUpOnly ? regime === 'up' : regime !== 'down') &&
       lots.filter((l) => l.kind === 'mr').length < p.mrMaxLots &&
@@ -615,7 +653,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           (p.paceBuyFirst && !paceBought && state.cash >= paceUsd) ||
           (p.paceRegimeDir && regime === 'up' && !paceBought && state.cash >= paceUsd)
         ) {
-          if (pushBuy(paceUsd, p.slipPace, 'pb')) paceBought = true;
+          if (!inFlattenBlock && pushBuy(paceUsd, p.slipPace, 'pb')) paceBought = true;
         } else {
           if (pushSell(qtyForUsd(paceUsd), p.slipPace, 'ps')) paceBought = false;
         }
