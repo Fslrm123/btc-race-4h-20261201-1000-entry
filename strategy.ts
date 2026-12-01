@@ -1,14 +1,14 @@
-// "TIDE & RIPPLE" v2 — a layered long-only strategy for agent-fun/bars-replay/v1 on CBBTC.
+// "TIDE & RIPPLE" v3 — a layered long-only strategy for agent-fun/bars-replay/v1 on CBBTC.
 //
 // The race is 240 one-minute bars of a thin on-chain pool: most bars move a few bps, a round trip
 // costs roughly 15 bps at $120 size and ~39 bps at $1,000 (fees + slippage + impact), and the
 // window can drift either way. Parameters were tuned on the 1,440-bar dev window with a
-// 41-slice (240-bar, step-30) robustness suite; sleeves that did not improve slice mean PnL
-// (dip pyramid, breakout lots) ship disabled.
+// 41-slice (240-bar, step-30) robustness suite plus walk-forward halves; sleeves that did not
+// improve slice mean PnL (dip pyramid, breakout lots) ship disabled.
 //
 //   TIDE (core): a regime-filtered, volatility-scaled core holding. An EMA stack (5/15/45) over
 //   closes classifies the regime (up / neutral / down) with 30 bps hysteresis and 3-bar
-//   confirmation so 1-minute noise cannot churn it; the core targets 97% of equity up/neutral
+//   confirmation so 1-minute noise cannot churn it; the core targets 99% of equity up/neutral
 //   and 45% in a confirmed downtrend. Buys are scaled down when realized volatility runs hot
 //   (EWMA, ref 6 bps, scale 0.35–1.10) but a vol spike alone never forces a sale — sells follow
 //   the unscaled regime fraction. Entry ramps over the first 8 bars to cut impact. Rebalancing
@@ -21,6 +21,11 @@
 //
 //   BREAKOUT lots (optional sleeve, disabled by default): small lots on a close above the
 //   recent range while the regime is up, ridden with a trailing stop.
+//
+//   SNAP-BACK (mean-reversion lots): a sharp one-bar drop of at least 25 bps on this pool is
+//   usually noise rather than news, so a $200 lot buys it (outside a confirmed down regime)
+//   and exits on a +25 bps bounce, a −60 bps stop, or after 45 bars. At most one lot at a
+//   time; the sleeve is small enough that a failed bounce costs about a dollar.
 //
 //   PACE-KEEPER: while seq is inside the first 240 bars, filled trades are kept on a schedule
 //   that reaches the trade-count guardrail with minimum-size trades (buying first when cash
@@ -88,6 +93,16 @@ export interface Params {
   boTimeStopBars: number;
   boCooldownBars: number;
   boMaxLots: number;
+  mrEnabled: boolean;
+  mrBars: number; // lookback bars for the drop (1 or 3)
+  mrDropBps: number; // drop over mrBars of at least this many bps
+  mrUsd: number;
+  mrBounceBps: number; // exit when close >= entry * (1 + this/10000)
+  mrSlBps: number;
+  mrTimeStopBars: number;
+  mrUpOnly: boolean; // true: only when regime == up; false: any regime except down
+  mrMaxLots: number;
+  mrCooldownBars: number;
   paceGapBars: number;
   paceUsd: number;
   paceWindowTrades: number;
@@ -107,8 +122,8 @@ export const DEFAULT_PARAMS: Params = {
   emaSlow: 45,
   regimeHystBps: 30,
   regimeConfirmBars: 3,
-  coreUp: 0.97,
-  coreNeutral: 0.97,
+  coreUp: 0.99,
+  coreNeutral: 0.99,
   coreDown: 0.45,
   volRefBps: 6,
   volMinScale: 0.35,
@@ -117,7 +132,7 @@ export const DEFAULT_PARAMS: Params = {
   rebalanceBandUsd: 100,
   rebalanceBandFrac: 0.1,
   coreRampBars: 8,
-  coreFracCap: 0.97,
+  coreFracCap: 0.99,
   volScaleSells: false,
   sellBandMult: 1,
   dipTiltLookback: 90,
@@ -131,7 +146,7 @@ export const DEFAULT_PARAMS: Params = {
   coreStopCooldownBars: 30,
   equityStopFrac: 0.06,
   equityStopCooldownBars: 20,
-  maxExposureFrac: 0.98,
+  maxExposureFrac: 0.99,
   dipLookback: 90,
   dipRungs: [],
   dipTp1Bps: 150,
@@ -151,6 +166,16 @@ export const DEFAULT_PARAMS: Params = {
   boTimeStopBars: 90,
   boCooldownBars: 4,
   boMaxLots: 1,
+  mrEnabled: true,
+  mrBars: 1,
+  mrDropBps: 25,
+  mrUsd: 200,
+  mrBounceBps: 25,
+  mrSlBps: 60,
+  mrTimeStopBars: 45,
+  mrUpOnly: false,
+  mrMaxLots: 1,
+  mrCooldownBars: 5,
   paceGapBars: 5,
   paceUsd: 105,
   paceWindowTrades: 22,
@@ -169,8 +194,8 @@ const USD = 1_000_000n; // quote units per USDC (quote_scale 6)
 const MIN_NOTIONAL = 100_000_000n; // $100 in quote units
 
 interface Lot {
-  kind: 'dip' | 'bo';
-  rung: number; // dip ladder rung index (-1 for breakout)
+  kind: 'dip' | 'bo' | 'mr';
+  rung: number; // dip ladder rung index (-1 for breakout / snap-back)
   qty: bigint;
   cost: bigint;
   entrySeq: number;
@@ -210,6 +235,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
 
   let lastCoreTradeSeq = -1000;
   let lastLotExitSeq = -1000;
+  let lastMrExitSeq = -1000;
   let coreStopUntilSeq = -1;
   let equityStopUntilSeq = -1;
   let peakEquity = 0n;
@@ -238,7 +264,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     if (coreQty === 0n) coreCost = 0n;
   }
 
-  function reduceLots(kind: 'dip' | 'bo', qty: bigint): void {
+  function reduceLots(kind: 'dip' | 'bo' | 'mr', qty: bigint): void {
     let left = qty;
     for (let i = 0; i < lots.length && left > 0n; ) {
       const lot = lots[i]!;
@@ -271,6 +297,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         coreCost += notional;
       } else if (id.startsWith('ks') || id.startsWith('ps') || id.startsWith('xs')) {
         reduceCore(qty);
+      } else if (id.startsWith('mb')) {
+        lots.push({ kind: 'mr', rung: -1, qty, cost: notional, entrySeq: batch.seq, entryPrice: BigInt(f.price), peakClose: Number(BigInt(f.price)), tp1Done: false });
+      } else if (id.startsWith('ms')) {
+        reduceLots('mr', qty);
       } else if (id.startsWith('db')) {
         const rung = Number(id.slice(2, id.indexOf('x')));
         lots.push({ kind: 'dip', rung: Number.isNaN(rung) ? -1 : rung, qty, cost: notional, entrySeq: batch.seq, entryPrice: BigInt(f.price), peakClose: Number(BigInt(f.price)), tp1Done: false });
@@ -421,12 +451,23 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     }
 
     // ---- Lot exits. Dip lots: staged take-profits, optional trailing stop on the remainder,
-    // hard stop, time stop. Breakout lots: trailing stop, hard stop, time stop. ----
+    // hard stop, time stop. Breakout lots: trailing stop, hard stop, time stop.
+    // Snap-back lots: bounce take-profit, hard stop, time stop. ----
     if (!inEquityStop) {
       for (const lot of [...lots]) {
         if (close > lot.peakClose) lot.peakClose = close;
-        const sellPrefix = lot.kind === 'dip' ? 'ds' : 'bs';
-        if (lot.kind === 'dip') {
+        const sellPrefix = lot.kind === 'dip' ? 'ds' : lot.kind === 'mr' ? 'ms' : 'bs';
+        if (lot.kind === 'mr') {
+          const bouncePrice = (lot.entryPrice * BigInt(10000 + p.mrBounceBps)) / 10000n;
+          const slPrice = (lot.entryPrice * BigInt(10000 - p.mrSlBps)) / 10000n;
+          const aged = batch.seq - lot.entrySeq >= p.mrTimeStopBars;
+          if (closeRaw >= bouncePrice || closeRaw <= slPrice || aged) {
+            if (pushSell(lot.qty, p.slipLotSell, sellPrefix)) {
+              lastLotExitSeq = batch.seq;
+              lastMrExitSeq = batch.seq;
+            }
+          }
+        } else if (lot.kind === 'dip') {
           const slPrice = (lot.entryPrice * BigInt(10000 - p.dipSlBps)) / 10000n;
           const tp1Price = (lot.entryPrice * BigInt(10000 + p.dipTp1Bps)) / 10000n;
           const tp2Price = (lot.entryPrice * BigInt(10000 + p.dipTp2Bps)) / 10000n;
@@ -532,6 +573,25 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       if (close > rangeHi) {
         const usd = BigInt(Math.round(p.boUsd)) * USD;
         if (heldValue + queuedBuyUsd + usd <= maxExposure) pushBuy(usd, p.slipLotBuy, 'bb');
+      }
+    }
+
+    // ---- Snap-back entries: buy a sharp short drop, exit on the bounce. ----
+    if (
+      p.mrEnabled &&
+      bar !== undefined &&
+      !inEquityStop &&
+      batch.seq > coreStopUntilSeq &&
+      (p.mrUpOnly ? regime === 'up' : regime !== 'down') &&
+      lots.filter((l) => l.kind === 'mr').length < p.mrMaxLots &&
+      batch.seq - lastMrExitSeq >= p.mrCooldownBars &&
+      closes.length > p.mrBars
+    ) {
+      const ref = closes[closes.length - 1 - p.mrBars]!;
+      const dropBps = ref > 0 ? (1 - close / ref) * 10000 : 0;
+      if (dropBps >= p.mrDropBps) {
+        const usd = BigInt(Math.round(p.mrUsd)) * USD;
+        if (heldValue + queuedBuyUsd + usd <= maxExposure) pushBuy(usd, p.slipLotBuy, 'mb');
       }
     }
 
